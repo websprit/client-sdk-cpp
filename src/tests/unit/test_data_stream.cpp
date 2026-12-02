@@ -201,6 +201,73 @@ TEST(DataStreamReaderTest, TerminalErrorWakesBlockedRead) {
   EXPECT_THROW((void)result.get(), DataStreamError);
 }
 
+TEST(DataStreamReaderTest, ReadNextWithTimeoutReturnsTimeoutAndLeavesStreamOpen) {
+  ByteStreamReader reader(ByteStreamInfo{});
+  std::vector<std::uint8_t> out;
+
+  EXPECT_EQ(reader.readNext(out, 20ms), StreamReadStatus::Timeout);
+
+  Access::chunk(reader, std::vector<std::uint8_t>{7, 8});
+  Access::end(reader, {{"done", "1"}});
+
+  EXPECT_EQ(reader.readNext(out, 20ms), StreamReadStatus::Ok);
+  EXPECT_EQ(out, (std::vector<std::uint8_t>{7, 8}));
+  EXPECT_EQ(reader.readNext(out, 20ms), StreamReadStatus::EndOfStream);
+  EXPECT_EQ(reader.info().attributes.at("done"), "1");
+}
+
+TEST(DataStreamReaderTest, ReadNextWithNonPositiveTimeoutIsNonBlocking) {
+  TextStreamReader reader(TextStreamInfo{});
+  std::string out;
+
+  EXPECT_EQ(reader.readNext(out, 0ms), StreamReadStatus::Timeout);
+  EXPECT_EQ(reader.readNext(out, -5ms), StreamReadStatus::Timeout);
+
+  Access::chunk(reader, "ready");
+  EXPECT_EQ(reader.readNext(out, 0ms), StreamReadStatus::Ok);
+  EXPECT_EQ(out, "ready");
+
+  Access::end(reader, {}, std::string("sender closed"));
+  EXPECT_THROW((void)reader.readNext(out, 0ms), DataStreamError);
+}
+
+TEST(DataStreamReaderTest, ReadNextWithTimeoutWakesOnChunkAndClose) {
+  auto text_reader = std::make_shared<TextStreamReader>(TextStreamInfo{});
+  std::string text_out;
+  auto chunk_future =
+      std::async(std::launch::async, [text_reader, &text_out] { return text_reader->readNext(text_out, 5s); });
+  EXPECT_EQ(chunk_future.wait_for(50ms), std::future_status::timeout);
+
+  Access::chunk(*text_reader, "ping");
+  ASSERT_EQ(chunk_future.wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(chunk_future.get(), StreamReadStatus::Ok);
+  EXPECT_EQ(text_out, "ping");
+
+  auto byte_reader = std::make_shared<ByteStreamReader>(ByteStreamInfo{});
+  auto close_future = std::async(std::launch::async, [byte_reader] {
+    std::vector<std::uint8_t> buf;
+    return byte_reader->readNext(buf, 5s);
+  });
+  EXPECT_EQ(close_future.wait_for(50ms), std::future_status::timeout);
+
+  byte_reader->close();
+  ASSERT_EQ(close_future.wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(close_future.get(), StreamReadStatus::EndOfStream);
+}
+
+TEST(DataStreamReaderTest, ReadNextWithMaxTimeoutDoesNotOverflowAndWakesOnError) {
+  auto reader = std::make_shared<ByteStreamReader>(ByteStreamInfo{});
+  auto result = std::async(std::launch::async, [reader] {
+    std::vector<std::uint8_t> buf;
+    return reader->readNext(buf, std::chrono::milliseconds::max());
+  });
+  EXPECT_EQ(result.wait_for(50ms), std::future_status::timeout);
+
+  Access::end(*reader, {}, std::string("participant disconnected"));
+  ASSERT_EQ(result.wait_for(5s), std::future_status::ready);
+  EXPECT_THROW((void)result.get(), DataStreamError);
+}
+
 // ---------------------------------------------------------------------------
 // Option / info conversion
 // ---------------------------------------------------------------------------

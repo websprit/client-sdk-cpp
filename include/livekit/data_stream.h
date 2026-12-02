@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -90,6 +91,16 @@ struct ByteStreamInfo : BaseStreamInfo {
   std::string name;
 };
 
+/// @brief Outcome of a bounded readNext() wait on a stream reader.
+enum class StreamReadStatus {
+  /// A chunk was read into the output parameter.
+  Ok,
+  /// The stream reached end-of-stream or close() was called.
+  EndOfStream,
+  /// The timeout elapsed before a chunk arrived or the stream ended.
+  Timeout,
+};
+
 // Readers
 //   - TextStreamReader: yields UTF-8 text chunks (std::string)
 //   - ByteStreamReader: yields raw bytes (std::vector<uint8_t>)
@@ -129,6 +140,25 @@ public:
   ///         limit, or the room disconnected mid-stream). Chunks received
   ///         before the error are returned first.
   bool readNext(std::string& out);
+
+  /// @brief Bounded blocking read of the next text chunk.
+  ///
+  /// Waits at most @p timeout for the next chunk or end-of-stream. When the
+  /// stream ends normally, any final attributes the sender attached on close
+  /// are merged into info().attributes before returning
+  /// StreamReadStatus::EndOfStream.
+  ///
+  /// A timeout leaves the stream open; the caller may retry or call close().
+  ///
+  /// @param out     Receives the next chunk when StreamReadStatus::Ok is returned.
+  /// @param timeout Maximum duration to wait. Non-positive values perform a
+  ///                non-blocking check.
+  /// @return StreamReadStatus::Ok if a chunk was read,
+  ///         StreamReadStatus::EndOfStream if the stream ended or close() was
+  ///         called, or StreamReadStatus::Timeout if @p timeout elapsed first.
+  /// @throws DataStreamError if the stream ended abnormally (after buffered
+  ///         chunks are drained).
+  [[nodiscard]] StreamReadStatus readNext(std::string& out, std::chrono::milliseconds timeout);
 
   /// @brief Read the entire stream into a single string.
   ///
@@ -205,6 +235,25 @@ public:
   ///         limit, or the room disconnected mid-stream). Chunks received
   ///         before the error are returned first.
   bool readNext(std::vector<std::uint8_t>& out);
+
+  /// @brief Bounded blocking read of the next byte chunk.
+  ///
+  /// Waits at most @p timeout for the next chunk or end-of-stream. When the
+  /// stream ends normally, any final attributes the sender attached on close
+  /// are merged into info().attributes before returning
+  /// StreamReadStatus::EndOfStream.
+  ///
+  /// A timeout leaves the stream open; the caller may retry or call close().
+  ///
+  /// @param out     Receives the next chunk when StreamReadStatus::Ok is returned.
+  /// @param timeout Maximum duration to wait. Non-positive values perform a
+  ///                non-blocking check.
+  /// @return StreamReadStatus::Ok if a chunk was read,
+  ///         StreamReadStatus::EndOfStream if the stream ended or close() was
+  ///         called, or StreamReadStatus::Timeout if @p timeout elapsed first.
+  /// @throws DataStreamError if the stream ended abnormally (after buffered
+  ///         chunks are drained).
+  [[nodiscard]] StreamReadStatus readNext(std::vector<std::uint8_t>& out, std::chrono::milliseconds timeout);
 
   /// @brief Read the entire stream into a single buffer.
   ///

@@ -152,27 +152,46 @@ public:
     cv_.notify_all();
   }
 
-  /// Pops the next chunk into @p out. Returns false at the end of the stream.
-  /// Throws DataStreamError once the queue is drained if the stream failed.
+  /// Pops the next chunk into @p out. Returns StreamReadStatus::EndOfStream at
+  /// the end of the stream, or StreamReadStatus::Timeout if @p timeout elapses
+  /// before a chunk or end-of-stream arrives. Throws DataStreamError once the
+  /// queue is drained if the stream failed.
   template <typename Info>
-  bool next(Chunk& out, Info& info, const char* reader_name) {
+  StreamReadStatus next(Chunk& out, Info& info, const char* reader_name,
+                        std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
     std::unique_lock<std::mutex> lock(mutex_);
-    if (!closed_ && !ended_ && queue_.empty() && !warned_ffi_thread_ && isOnFfiCallbackThread()) {
-      warned_ffi_thread_ = true;
-      LK_LOG_WARN(
-          "{}::readNext called on the SDK event thread; this blocks event delivery and can deadlock. "
-          "Read from a separate thread instead.",
-          reader_name);
+    const auto ready = [this] { return closed_ || ended_ || !queue_.empty(); };
+    if (!ready()) {
+      if (timeout.has_value() && *timeout <= std::chrono::milliseconds::zero()) {
+        return StreamReadStatus::Timeout;
+      }
+      if (!warned_ffi_thread_ && isOnFfiCallbackThread()) {
+        warned_ffi_thread_ = true;
+        LK_LOG_WARN(
+            "{}::readNext called on the SDK event thread; this blocks event delivery and can deadlock. "
+            "Read from a separate thread instead.",
+            reader_name);
+      }
+      if (timeout.has_value()) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto max_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - now);
+        const auto wait_ms = std::min(*timeout, max_ms);
+        if (!cv_.wait_until(lock, now + wait_ms, ready)) {
+          return StreamReadStatus::Timeout;
+        }
+      } else {
+        cv_.wait(lock, ready);
+      }
     }
-    cv_.wait(lock, [this] { return closed_ || ended_ || !queue_.empty(); });
 
     if (closed_) {
-      return false;
+      return StreamReadStatus::EndOfStream;
     }
     if (!queue_.empty()) {
       out = std::move(queue_.front());
       queue_.pop_front();
-      return true;
+      return StreamReadStatus::Ok;
     }
 
     // Ended and drained.
@@ -185,7 +204,7 @@ public:
     if (error_) {
       throw DataStreamError(*error_);
     }
-    return false;
+    return StreamReadStatus::EndOfStream;
   }
 
 private:
@@ -216,7 +235,13 @@ void TextStreamReader::onStreamEnded(const std::map<std::string, std::string>& a
   impl_->end(attributes, std::move(error));
 }
 
-bool TextStreamReader::readNext(std::string& out) { return impl_->next(out, info_, "TextStreamReader"); }
+bool TextStreamReader::readNext(std::string& out) {
+  return impl_->next(out, info_, "TextStreamReader") == StreamReadStatus::Ok;
+}
+
+StreamReadStatus TextStreamReader::readNext(std::string& out, std::chrono::milliseconds timeout) {
+  return impl_->next(out, info_, "TextStreamReader", timeout);
+}
 
 std::string TextStreamReader::readAll() {
   std::string result;
@@ -240,7 +265,13 @@ void ByteStreamReader::onStreamEnded(const std::map<std::string, std::string>& a
   impl_->end(attributes, std::move(error));
 }
 
-bool ByteStreamReader::readNext(std::vector<std::uint8_t>& out) { return impl_->next(out, info_, "ByteStreamReader"); }
+bool ByteStreamReader::readNext(std::vector<std::uint8_t>& out) {
+  return impl_->next(out, info_, "ByteStreamReader") == StreamReadStatus::Ok;
+}
+
+StreamReadStatus ByteStreamReader::readNext(std::vector<std::uint8_t>& out, std::chrono::milliseconds timeout) {
+  return impl_->next(out, info_, "ByteStreamReader", timeout);
+}
 
 std::vector<std::uint8_t> ByteStreamReader::readAll() {
   std::vector<std::uint8_t> result;
