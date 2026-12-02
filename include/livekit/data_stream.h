@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -37,6 +39,22 @@ class LocalParticipant;
 /// Chosen to balance throughput and latency, and to work well with WebRTC data
 /// channels.
 constexpr std::size_t kStreamChunkSize = 15'000; // 15 KB
+
+/// @brief Error raised by data stream operations.
+///
+/// Thrown by TextStreamReader / ByteStreamReader when an incoming stream ends
+/// abnormally (for example the sender closed it with a reason, the stream
+/// exceeded the receive size limit, or the room disconnected mid-stream). The
+/// message carries the SDK's error description.
+///
+/// Derives from std::runtime_error, so existing
+/// `catch (const std::runtime_error&)` handlers keep working.
+class LIVEKIT_API DataStreamError : public std::runtime_error {
+public:
+  /// @brief Construct an error with a description.
+  /// @param message Human-readable error description.
+  explicit DataStreamError(const std::string& message);
+};
 
 /// Base metadata for any stream (text or bytes).
 struct BaseStreamInfo {
@@ -73,84 +91,208 @@ struct ByteStreamInfo : BaseStreamInfo {
   std::string name;
 };
 
+/// @brief Outcome of a bounded readNext() wait on a stream reader.
+enum class StreamReadStatus {
+  /// A chunk was read into the output parameter.
+  Ok,
+  /// The stream reached end-of-stream or close() was called.
+  EndOfStream,
+  /// The timeout elapsed before a chunk arrived or the stream ended.
+  Timeout,
+};
+
 // Readers
 //   - TextStreamReader: yields UTF-8 text chunks (std::string)
 //   - ByteStreamReader: yields raw bytes (std::vector<uint8_t>)
 
-/// Reader for incoming text streams.
-/// Created internally by the SDK when a text stream header is received.
+/// @brief Reader for incoming text streams.
+///
+/// Created by the SDK when a remote participant opens a text stream on a topic
+/// with a handler registered via Room::registerTextStreamHandler(). The SDK
+/// decompresses and reassembles the stream; each chunk is valid UTF-8.
+///
+/// Reading blocks the calling thread. Stream handlers run on the SDK's event
+/// thread, which also delivers the chunks, so never read from inside the
+/// handler: move the reader to another thread first.
 class LIVEKIT_API TextStreamReader {
 public:
-  /// Construct a reader from initial stream metadata.
+  /// @brief Construct a detached reader from stream metadata.
+  ///
+  /// A reader built this way is not connected to any incoming stream and
+  /// never receives data. Readers for real streams are created by the SDK.
+  /// @param info Stream metadata.
   explicit TextStreamReader(TextStreamInfo info);
+  ~TextStreamReader();
 
   TextStreamReader(const TextStreamReader&) = delete;
   TextStreamReader& operator=(const TextStreamReader&) = delete;
 
-  /// Blocking read of next text chunk.
-  /// Returns false when the stream has ended.
+  /// @brief Blocking read of the next text chunk.
+  ///
+  /// When the stream ends normally, any final attributes the sender attached
+  /// on close are merged into info().attributes before this returns false.
+  ///
+  /// @param out Receives the next chunk.
+  /// @return True if a chunk was read; false when the stream has ended or
+  ///         close() was called.
+  /// @throws DataStreamError if the stream ended abnormally (for example the
+  ///         sender closed it with a reason, it exceeded the receive size
+  ///         limit, or the room disconnected mid-stream). Chunks received
+  ///         before the error are returned first.
   bool readNext(std::string& out);
 
-  /// Convenience: read entire stream into a single string.
-  /// Blocks until the stream is closed.
+  /// @brief Bounded blocking read of the next text chunk.
+  ///
+  /// Waits at most @p timeout for the next chunk or end-of-stream. When the
+  /// stream ends normally, any final attributes the sender attached on close
+  /// are merged into info().attributes before returning
+  /// StreamReadStatus::EndOfStream.
+  ///
+  /// A timeout leaves the stream open; the caller may retry or call close().
+  ///
+  /// @param out     Receives the next chunk when StreamReadStatus::Ok is returned.
+  /// @param timeout Maximum duration to wait. Non-positive values perform a
+  ///                non-blocking check.
+  /// @return StreamReadStatus::Ok if a chunk was read,
+  ///         StreamReadStatus::EndOfStream if the stream ended or close() was
+  ///         called, or StreamReadStatus::Timeout if @p timeout elapsed first.
+  /// @throws DataStreamError if the stream ended abnormally (after buffered
+  ///         chunks are drained).
+  [[nodiscard]] StreamReadStatus readNext(std::string& out, std::chrono::milliseconds timeout);
+
+  /// @brief Read the entire stream into a single string.
+  ///
+  /// Blocks until the stream ends.
+  ///
+  /// @return The concatenated text.
+  /// @throws DataStreamError if the stream ended abnormally.
   std::string readAll();
 
-  /// Metadata associated with this stream.
+  /// @brief Stop reading early.
+  ///
+  /// Discards buffered chunks and wakes any thread blocked in readNext() or
+  /// readAll(), which then return the end of the stream. Idempotent.
+  void close();
+
+  /// @brief Metadata associated with this stream.
+  ///
+  /// Attributes the sender attached when closing the stream are merged in
+  /// once readNext() or readAll() has reached the end of the stream, on the
+  /// reading thread. Don't call this concurrently with readNext() from
+  /// another thread.
+  ///
+  /// @return Stream metadata.
   const TextStreamInfo& info() const noexcept { return info_; }
 
 private:
   friend class Room;
+  friend struct DataStreamReaderTestAccess;
+  struct Impl;
 
-  /// Called by the Room when a new chunk arrives.
-  void onChunkUpdate(const std::string& text);
+  /// Called by the Room when a chunk arrives.
+  void onChunkReceived(std::string text);
 
-  /// Called by the Room when the stream is closed.
-  /// Additional trailer attributes are merged into info().attributes.
-  void onStreamClose(const std::map<std::string, std::string>& trailer_attrs);
+  /// Called by the Room when the stream ends. @p error is set when the stream
+  /// ended abnormally.
+  void onStreamEnded(const std::map<std::string, std::string>& attributes, std::optional<std::string> error);
 
   TextStreamInfo info_;
-
-  // Queue of text chunks; empty string with closed_==true means EOS.
-  std::deque<std::string> queue_;
-  bool closed_ = false;
-
-  std::mutex mutex_;
-  std::condition_variable cv_;
+  std::unique_ptr<Impl> impl_;
 };
 
-/// Reader for incoming byte streams.
+/// @brief Reader for incoming byte streams.
+///
+/// Created by the SDK when a remote participant opens a byte stream on a topic
+/// with a handler registered via Room::registerByteStreamHandler(). The SDK
+/// decompresses and reassembles the stream.
+///
+/// Reading blocks the calling thread. Stream handlers run on the SDK's event
+/// thread, which also delivers the chunks, so never read from inside the
+/// handler: move the reader to another thread first.
 class LIVEKIT_API ByteStreamReader {
 public:
-  /// Construct a reader from initial stream metadata.
+  /// @brief Construct a detached reader from stream metadata.
+  ///
+  /// A reader built this way is not connected to any incoming stream and
+  /// never receives data. Readers for real streams are created by the SDK.
+  /// @param info Stream metadata.
   explicit ByteStreamReader(ByteStreamInfo info);
+  ~ByteStreamReader();
 
   ByteStreamReader(const ByteStreamReader&) = delete;
   ByteStreamReader& operator=(const ByteStreamReader&) = delete;
 
-  /// Blocking read of next byte chunk.
-  /// Returns false when the stream has ended.
+  /// @brief Blocking read of the next byte chunk.
+  ///
+  /// When the stream ends normally, any final attributes the sender attached
+  /// on close are merged into info().attributes before this returns false.
+  ///
+  /// @param out Receives the next chunk.
+  /// @return True if a chunk was read; false when the stream has ended or
+  ///         close() was called.
+  /// @throws DataStreamError if the stream ended abnormally (for example the
+  ///         sender closed it with a reason, it exceeded the receive size
+  ///         limit, or the room disconnected mid-stream). Chunks received
+  ///         before the error are returned first.
   bool readNext(std::vector<std::uint8_t>& out);
 
-  /// Metadata associated with this stream.
+  /// @brief Bounded blocking read of the next byte chunk.
+  ///
+  /// Waits at most @p timeout for the next chunk or end-of-stream. When the
+  /// stream ends normally, any final attributes the sender attached on close
+  /// are merged into info().attributes before returning
+  /// StreamReadStatus::EndOfStream.
+  ///
+  /// A timeout leaves the stream open; the caller may retry or call close().
+  ///
+  /// @param out     Receives the next chunk when StreamReadStatus::Ok is returned.
+  /// @param timeout Maximum duration to wait. Non-positive values perform a
+  ///                non-blocking check.
+  /// @return StreamReadStatus::Ok if a chunk was read,
+  ///         StreamReadStatus::EndOfStream if the stream ended or close() was
+  ///         called, or StreamReadStatus::Timeout if @p timeout elapsed first.
+  /// @throws DataStreamError if the stream ended abnormally (after buffered
+  ///         chunks are drained).
+  [[nodiscard]] StreamReadStatus readNext(std::vector<std::uint8_t>& out, std::chrono::milliseconds timeout);
+
+  /// @brief Read the entire stream into a single buffer.
+  ///
+  /// Blocks until the stream ends.
+  ///
+  /// @return The concatenated bytes.
+  /// @throws DataStreamError if the stream ended abnormally.
+  std::vector<std::uint8_t> readAll();
+
+  /// @brief Stop reading early.
+  ///
+  /// Discards buffered chunks and wakes any thread blocked in readNext() or
+  /// readAll(), which then return the end of the stream. Idempotent.
+  void close();
+
+  /// @brief Metadata associated with this stream.
+  ///
+  /// Attributes the sender attached when closing the stream are merged in
+  /// once readNext() or readAll() has reached the end of the stream, on the
+  /// reading thread. Don't call this concurrently with readNext() from
+  /// another thread.
+  ///
+  /// @return Stream metadata.
   const ByteStreamInfo& info() const noexcept { return info_; }
 
 private:
   friend class Room;
+  friend struct DataStreamReaderTestAccess;
+  struct Impl;
 
-  /// Called by the Room when a new chunk arrives.
-  void onChunkUpdate(const std::vector<std::uint8_t>& bytes);
+  /// Called by the Room when a chunk arrives.
+  void onChunkReceived(std::vector<std::uint8_t> bytes);
 
-  /// Called by the Room when the stream is closed.
-  /// Additional trailer attributes are merged into info().attributes.
-  void onStreamClose(const std::map<std::string, std::string>& trailer_attrs);
+  /// Called by the Room when the stream ends. @p error is set when the stream
+  /// ended abnormally.
+  void onStreamEnded(const std::map<std::string, std::string>& attributes, std::optional<std::string> error);
 
   ByteStreamInfo info_;
-
-  std::deque<std::vector<std::uint8_t>> queue_;
-  bool closed_ = false;
-
-  std::mutex mutex_;
-  std::condition_variable cv_;
+  std::unique_ptr<Impl> impl_;
 };
 
 /// Base class for sending data streams.
@@ -267,7 +409,8 @@ private:
 ///
 /// The TextStreamReader is provided as a shared_ptr to ensure it remains
 /// alive for the duration of asynchronous reads (for example, when the
-/// user spawns a background thread to consume the stream).
+/// user spawns a background thread to consume the stream). The handler runs on
+/// the SDK event thread and must not read from the stream itself.
 using TextStreamHandler =
     std::function<void(std::shared_ptr<TextStreamReader>, const std::string& participant_identity)>;
 
@@ -275,7 +418,8 @@ using TextStreamHandler =
 ///
 /// The ByteStreamReader is provided as a shared_ptr to ensure it remains
 /// alive for the duration of asynchronous reads (for example, file writes
-/// or background processing).
+/// or background processing). The handler runs on the SDK event thread and
+/// must not read from the stream itself.
 using ByteStreamHandler =
     std::function<void(std::shared_ptr<ByteStreamReader>, const std::string& participant_identity)>;
 
